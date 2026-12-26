@@ -8,6 +8,7 @@
     <meta name="theme-color" content="#0a192f">
     <script src="https://www.gstatic.com/firebasejs/10.8.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.8.1/firebase-firestore-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.8.1/firebase-auth-compat.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
@@ -2027,16 +2028,48 @@
             appId: "1:382613220370:web:dff5fdf0e8736380487ccb"
         };
         
-        if (!firebase.apps.length) {
-            firebase.initializeApp(firebaseConfig);
-        }
-        const firestore = firebase.firestore();
+        let firestore = null;
+        try {
+            if (typeof firebase !== 'undefined') {
+                if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
+                firestore = firebase.firestore();
+            }
+        } catch (e) { console.warn('Firebase indisponível (sem sinal?): app segue local.', e); }
 
-        let syncInProgress = false;
+        // Login embutido (anônimo): sessão guardada no aparelho, renovação automática,
+        // nenhuma tela/campo de login no campo. Sem sinal, a fila local guarda tudo
+        // e a sincronização espera a sessão quando o sinal voltar.
+        var sessaoEmbutidaPronta;
+        function garantirSessaoEmbutida() {
+            if (sessaoEmbutidaPronta) return sessaoEmbutidaPronta;
+            sessaoEmbutidaPronta = (async () => {
+                try {
+                    if (typeof firebase === 'undefined' || !firebase.auth) return null;
+                    const auth = firebase.auth();
+                    try { await auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL); } catch (e) {}
+                    if (auth.currentUser) return auth.currentUser;
+                    const usuario = await new Promise(resolve => {
+                        const parar = auth.onAuthStateChanged(u => { parar(); resolve(u); }, () => resolve(null));
+                        setTimeout(() => resolve(auth.currentUser), 4000);
+                    });
+                    if (usuario) return usuario;
+                    const cred = await auth.signInAnonymously();
+                    return cred.user;
+                } catch (err) {
+                    console.warn('Sessão embutida aguardando sinal:', err);
+                    sessaoEmbutidaPronta = null;
+                    return null;
+                }
+            })();
+            return sessaoEmbutidaPronta;
+        }
+        garantirSessaoEmbutida();
+
+        var syncInProgress = false;
 
         // Inicia o motor que escuta a internet
         function initSyncEngine() {
-            window.addEventListener('online', () => { trySyncQueue(); pullFromSheets(); });
+            window.addEventListener('online', async () => { await garantirSessaoEmbutida(); trySyncQueue(); pullFromSheets(); });
             window.addEventListener('offline', () => updateSyncIndicator());
             updateSyncIndicator();
             if(navigator.onLine) { trySyncQueue(); pullFromSheets(); }
@@ -2059,8 +2092,9 @@
         }
 
         // Tenta enviar a fila pro Firebase
-        function trySyncQueue() {
-            if(syncInProgress || !db) { updateSyncIndicator(); return; }
+        async function trySyncQueue() {
+            if(syncInProgress || !db || !firestore) { updateSyncIndicator(); return; }
+            if(!(await garantirSessaoEmbutida())) { updateSyncIndicator(); return; }
             syncInProgress = true;
 
             getAllDB('syncQueue', (items) => {
@@ -2131,7 +2165,8 @@
 
         // Puxa do Firebase o que os outros aparelhos salvaram
         async function pullFromSheets() {
-            if (!navigator.onLine || !db) return;
+            if (!navigator.onLine || !db || !firestore) return;
+            if(!(await garantirSessaoEmbutida())) return;
 
             for (const [sheet, cfg] of Object.entries(SYNC_CATEGORIES)) {
                 try {
